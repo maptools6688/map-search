@@ -410,14 +410,25 @@ a.cite-marker:hover { background: #f5b7b1; }
   font-size: 12.5px;
   color: #5a7a9a;
   background: #f0f5fb;
-  border-left: 3px solid var(--primary-light);
-  border-radius: 0 6px 6px 0;
+  border-radius: 6px;
   padding: 6px 12px;
   margin: 8px 0 4px;
   line-height: 1.6;
 }
 .cite-reason-icon {
   margin-right: 5px;
+}
+.cite-reason-label {
+  color: var(--primary);
+  font-weight: 600;
+}
+.cite-reason-text {
+  background: #fff3c4;
+  color: var(--text);
+  padding: 1px 3px;
+  border-radius: 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
 }
 
 /* ── RIS download row ── */
@@ -1870,16 +1881,145 @@ function isExternalJournal(id) {
 // OpenAlex is free, sends CORS "*" (browser can call it directly, no Worker needed),
 // and returns abstracts (as an inverted index) for virtually all articles including
 // very recent ones — unlike CrossRef/Semantic Scholar which miss many Elsevier abstracts.
+// ============================================================
+// 顶刊语义检索（Nature / Science / PNAS）
+// ============================================================
+// 这三本刊单年数千篇（2026 年合计约 1.1 万篇），无法像 MAP 刊那样"拉全量到
+// 浏览器逐篇打分"，因此改用 OpenAlex 的语义搜索：把段落主题摘要作为查询，
+// 由 OpenAlex 服务端返回最相关的少量文章。API key 放在 Cloudflare Worker 侧，
+// 前端只发查询文本，不暴露 key。
+// ── 顶刊总开关 ──
+// 改成 false = 完全隐藏顶刊：前端一个请求都不发，结果里不会有任何 Nature/Science/PNAS，
+// Cloudflare Worker 不需要再动（旧 Worker 没有 /api/openalex-semantic 路由也不会报错）。
+// 改回 true = 恢复顶刊，此时 Worker 必须已部署 3.0（含 openalex-semantic 路由）。
+const TOP_ENABLED = true;
+
+const TOP_JOURNALS = [
+  { id: 'nature',  lockId: 'top-nature',  name: 'Nature',  sourceId: 'S137773608' },
+  { id: 'science', lockId: 'top-science', name: 'Science', sourceId: 'S3880285' },
+  { id: 'pnas',    lockId: 'top-pnas',    name: 'PNAS',    sourceId: 'S125754415' }
+];
+// 实测：真相关 ≥0.84，语义漂移的噪音 ≤0.81。顶刊库很窄，非模式作物段落
+// （如火龙果镍胁迫）会返回"抗氧化""胁迫"这类泛匹配的无关文章，必须设门槛挡住。
+const TOP_SCORE_MIN = 0.82;
+// 每段最多引用 2 篇顶刊，避免挤占 MAP 自家期刊的曝光。
+// 仅在"全部期刊"模式下生效；用户在段落面板单独锁定某本顶刊时不限额（见 TOP_LOCKED_PER_PAGE）。
+const TOP_MAX_PER_PARA = 2;
+// 用户单独锁定一本顶刊时：只搜这一本、不与 MAP 混排，因此不设 2 篇上限，
+// 候选量放大到 15 篇，最终数量由 AI 精排决定（与 MAP 刊"按正常数量显示"一致）。
+const TOP_LOCKED_PER_PAGE = 15;
+// OpenAlex 免费 key 的语义查询上限为 1500 字符，超出直接 HTTP 400。
+const TOP_QUERY_MAX = 1400;
+
+// 用户在段落面板锁定的期刊是不是某本顶刊（返回 TOP_JOURNALS 里的那一项，否则 null）
+function lockedTopJournal() {
+  return TOP_JOURNALS.find(j => j.lockId === currentCiteJournal) || null;
+}
+
+// OpenAlex 的摘要是"倒排索引"结构，需还原成正常文本
+function reconstructAbstract(ai) {
+  if (!ai || !Object.keys(ai).length) return '';
+  let maxi = 0;
+  for (const ps of Object.values(ai)) for (const p of ps) if (p > maxi) maxi = p;
+  const arr = new Array(maxi + 1).fill('');
+  for (const w of Object.keys(ai)) for (const p of ai[w]) arr[p] = w;
+  return arr.join(' ').trim();
+}
+
+async function fetchTopJournalArticles(topicText, opts) {
+  if (!TOP_ENABLED) return []; // 顶刊已关闭：直接返回空，不发请求
+  const q = String(topicText || '').trim().slice(0, TOP_QUERY_MAX);
+  if (!q) return [];
+  // opts.sources：只搜指定的顶刊（用户锁定单本顶刊时用）；默认三本全搜
+  const sources = (opts && opts.sources && opts.sources.length)
+    ? opts.sources
+    : TOP_JOURNALS.map(j => j.sourceId);
+  const perPage = (opts && opts.perPage) || 8;
+  const endY = new Date().getFullYear();
+  const startY = endY - 2; // 与 MAP 刊一致的滚动 3 年窗口
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    const resp = await fetch(CFG.proxyUrl + '/api/openalex-semantic', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        q: q,
+        sources: sources,
+        startYear: startY,
+        endYear: endY,
+        perPage: perPage
+      }),
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    // Worker 未部署该路由 / 上游异常 → 静默返回空，绝不影响 MAP 主流程
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    const items = (data && data.results) || [];
+    const out = [];
+    for (const it of items) {
+      const score = typeof it.relevance_score === 'number' ? it.relevance_score : 0;
+      if (score < TOP_SCORE_MIN) continue;
+      const doi = (it.doi || '').replace(/^https?:\/\/(dx\.)?doi\.org\//i, '');
+      const title = stripHtml(it.title || '');
+      if (!title || !doi) continue;
+      const abs = stripHtml(reconstructAbstract(it.abstract_inverted_index))
+        .replace(/^ABSTRACT\s*/i, '').replace(/^[^\w\u4e00-\u9fff]+/, '').trim();
+      // 只保留有摘要的：AI 标注阶段要读摘要才能写出有依据的推荐理由
+      if (!abs) continue;
+      const srcId = it.primary_location && it.primary_location.source && it.primary_location.source.id;
+      // 锁定单本顶刊时做二次校验：结果必须真的来自这一本（上游 filter 理论上已限制，
+      // 但"锁定某刊就只出该刊"是硬规则，不能依赖上游）。
+      if (opts && opts.onlySource && !(srcId && String(srcId).endsWith(opts.onlySource))) continue;
+      const jObj = TOP_JOURNALS.find(j => srcId && String(srcId).endsWith(j.sourceId)) || null;
+      out.push({
+        title: title, titleCn: '', abstract: abs.slice(0, 400), doi: doi,
+        jId: jObj ? jObj.id : 'top', jName: jObj ? jObj.name : 'Top Journal',
+        year: it.publication_year || '',
+        volume: (it.biblio && it.biblio.volume) || '',
+        issue: (it.biblio && it.biblio.issue) || '',
+        type: (it.type || 'article').toString().replace(/^types:/, '').toUpperCase(),
+        score: Math.round(score * 100),
+        isTop: true
+      });
+    }
+    return out;
+  } catch (e) {
+    console.warn('Top-journal semantic fetch failed:', e.message);
+    return [];
+  }
+}
+
 async function fetchExternalArticles(j) {
   const issn = j.issn;
   if (!issn) return [];
   const startY = new Date().getFullYear() - 2; // 与 MAP 同步：滚动 3 年窗口
-  const url = 'https://api.openalex.org/works?filter=primary_location.source.issn:' + encodeURIComponent(issn) +
-    ',from_publication_date:' + startY + '-01-01&sort=publication_date:desc&per-page=200&mailto=map-search-tool@example.com';
+  const filter = 'primary_location.source.issn:' + issn + ',from_publication_date:' + startY + '-01-01';
+  // 优先走 Worker 代理（带 OpenAlex API key + 结果缓存）；Worker 不可用时回退浏览器直连，
+  // 保证外刊检索不会因为 Worker 未部署或升级而失效。
+  let data = null;
   try {
-    const resp = await fetch(url);
-    if (!resp.ok) return [];
-    const data = await resp.json();
+    const resp = await fetch(CFG.proxyUrl + '/api/openalex', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filter: filter, sort: 'publication_date:desc', perPage: 200 })
+    });
+    if (resp.ok) data = await resp.json();
+  } catch (e) { /* 回退直连 */ }
+  if (!data) {
+    try {
+      const url = 'https://api.openalex.org/works?filter=' + encodeURIComponent(filter) +
+        '&sort=publication_date:desc&per-page=200&mailto=map-search-tool@example.com';
+      const resp = await fetch(url);
+      if (resp.ok) data = await resp.json();
+    } catch (e) {
+      console.warn('OpenAlex fetch failed for', j.id, e.message);
+      return [];
+    }
+  }
+  try {
+    if (!data) return [];
     const items = (data && data.results) || [];
     const out = [];
     for (const it of items) {
@@ -2318,6 +2458,19 @@ function initCiteJournalDropdown() {
     d.onclick = function() { pickCiteJournal(j.id, j.name, d); };
     dd.appendChild(d);
   }
+  // 顶刊（Nature / Science / PNAS）：走语义检索，锁定其中一本时结果只来自该刊，
+  // 且不适用"顶刊最多 2 篇"的限额（用户明确只要这一本，按正常数量显示）。
+  // TOP_ENABLED = false 时不展示这些选项。
+  if (TOP_ENABLED) {
+    for (const t of TOP_JOURNALS) {
+      const d = document.createElement('div');
+      d.className = 'journal-opt';
+      d.setAttribute('data-val', t.lockId);
+      d.textContent = t.name + '（顶刊）';
+      d.onclick = function() { pickCiteJournal(t.lockId, t.name + '（顶刊）', d); };
+      dd.appendChild(d);
+    }
+  }
 }
 function toggleCiteJournalDrop(e) {
   e.stopPropagation();
@@ -2492,7 +2645,7 @@ ${journalIndex}
 
 VALID JOURNAL IDS (use ONLY ids from this list — never invent one): ${validJournalIds}
 
-Given the paragraph below, do THREE things in order:
+Given the paragraph below, do FOUR things in order:
 1. FIRST, determine the PRIMARY research field / subject of the paragraph (e.g., forestry & tree salt tolerance, plant-microbe interactions, food materials, cancer care). State it briefly in "field".
 2. Select 5-8 MAP journals that are MOST topically relevant. Read each journal's 范围描述 AND 关键词 together — a journal may cover the topic even if the description alone doesn't spell it out. Consider: what is the core research question? which journals actually publish this type of research?
    CROSS-DISCIPLINARY RULE: Many paragraphs span disciplines (e.g., microbial treatment of tree salt tolerance = forestry + microbiology). Identify the PRIMARY subject (what is being studied — e.g., trees / forest / woody plants) and ALWAYS include journals from that primary domain. Do NOT let secondary methods (microbial inoculation, molecular tools) overshadow the primary subject.
@@ -2501,6 +2654,7 @@ Given the paragraph below, do THREE things in order:
    **SPECIES/GENUS RULE**: If the paragraph studies a specific organism, at least one query MUST be its exact species or genus name (e.g. "Dendrobium sinense", "Dendrobium", "Pleione"). Exact organism names are the single strongest recall signal.
    **WHY 2-3 WORDS MATTERS**: Long queries like "orchid pseudobulb drought stress" match unrelated drought/stress papers (rice, chrysanthemum, lily) that merely share the generic words, and those crowd out the genuinely relevant articles. Keep each query to a tight 2-3 word concept instead.
    **SYNONYM EXPANSION (crucial)**: For each named gene or protein, ALSO add at least one query using its well-known synonyms, aliases, or family/subfamily names — because article titles and abstracts often use a DIFFERENT name for the same entity, and literal string matching will miss them. Examples: FT → "florigen" or "PEBP family"; TOE1/AP2 → "AP2 transcription factor" or "miR172 target"; SOC1 → "MADS-box flowering"; FT-FD complex → "florigen activation complex". Include the gene symbol form AND its descriptive/protein-name form. Do not exceed 6 queries total.
+4. Write a dense English "topic" summary (max 150 words) covering EVERY part of the paragraph — the species, genes/proteins, stresses or treatments, physiological processes and methods mentioned anywhere in it, including the final paragraphs. This summary is fed to a semantic literature search, so keep the specific scientific terms (e.g. "Dendrobium sinense", "nickel stress", "melatonin", "ROS scavenging", "RNA-seq", "WGCNA") and drop all narrative, transitions and filler. Do NOT write it in Chinese.
 
 Paragraph:
 """
@@ -2510,14 +2664,16 @@ ${para}
 Return ONLY valid JSON (no markdown, no extra text):
 {
   "field": "brief primary research field",
+  "topic": "A dense English summary (max 150 words) of ALL research topics covered by the paragraph — species, genes/proteins, stresses/treatments, physiological processes, methods. Written for semantic literature retrieval: keep the specific scientific terms, drop the narrative. Cover EVERY part of the paragraph, including the later paragraphs.",
   "queries": ["query1", "query2", "query3", "query4", "query5", "query6"],
   "journals": ["id1", "id2", "id3", "id4", "id5"]
 }`;
 
-    const extractResp = await callDeepSeek(extractPrompt, 400);
+    const extractResp = await callDeepSeek(extractPrompt, 600);
     let queries = [];
     let selectedJournals = [];
     let selectedField = '';
+    let topicSummary = '';
     try {
       const match = extractResp.match(/\{[\s\S]*\}/);
       if (match) {
@@ -2525,11 +2681,15 @@ Return ONLY valid JSON (no markdown, no extra text):
         queries = parsed.queries || [];
         selectedJournals = parsed.journals || [];
         selectedField = parsed.field || '';
+        topicSummary = parsed.topic || '';
       }
     } catch {
       // fallback: use raw paragraph as query, search all
     }
     if (!queries.length) queries = [para.slice(0, 80)];
+    // 顶刊语义检索用的查询文本：优先 AI 摘要（覆盖全段、长度可控），
+    // AI 没给就退化为段落开头（免费 key 上限 1500 字符，超出直接 400）。
+    if (!topicSummary) topicSummary = para.slice(0, TOP_QUERY_MAX);
     // Validate that selected journals exist in MAP_JOURNALS — resolving hallucinated
     // ids instead of dropping them (dropping silently skips an entire journal).
     selectedJournals = resolveJournalIds(selectedJournals);
@@ -2542,13 +2702,21 @@ Return ONLY valid JSON (no markdown, no extra text):
 
     // ── User-locked journal (段落检索"限定期刊") ──
     // 用户在段落面板选了具体期刊时，覆盖 AI 的选刊结果，让推荐只来自该刊。
-    if (currentCiteJournal !== 'all') {
+    // 锁定的是顶刊（Nature/Science/PNAS）时：完全不拉 MAP，只做该顶刊的语义检索，
+    // 且不适用"顶刊最多 2 篇"的限额 —— 用户明确只要这一本，按正常数量显示。
+    const lockedTop = lockedTopJournal();
+    if (lockedTop) {
+      selectedJournals = [];
+      selectedField = TOP_ENABLED
+        ? '限定期刊：' + lockedTop.name + '（顶刊）'
+        : '顶刊已关闭（TOP_ENABLED = false）';
+    } else if (currentCiteJournal !== 'all') {
       selectedJournals = [currentCiteJournal];
       const jObj = MAP_JOURNALS.find(x => x.id === currentCiteJournal);
       selectedField = '限定期刊：' + (jObj ? jObj.name + (jObj.nameCN ? ' (' + jObj.nameCN + ')' : '') : currentCiteJournal);
     }
     // If AI didn't pick any journals, fall back to keyword-based findArticles
-    if (!selectedJournals.length) {
+    if (!selectedJournals.length && !lockedTop) {
       resultsDiv.innerHTML = '<div class="card" style="text-align:center;padding:28px;color:var(--text-light);font-size:14px;">AI 未能匹配到合适期刊，正在用关键词全平台检索…</div>';
     }
 
@@ -2626,6 +2794,29 @@ Return ONLY valid JSON (no markdown, no extra text):
       }
     }
 
+    // ── 顶刊语义检索（Nature / Science / PNAS）──
+    // 固定每次都搜这三本，不依赖 AI 选刊（实测 AI 选刊会漏选、甚至编造 id）。
+    // 锁定 MAP 刊时跳过 —— 用户锁定某刊时，结果必须只来自该刊。
+    // 锁定某本顶刊时：只搜这一本，候选量放大到 TOP_LOCKED_PER_PAGE，不设 2 篇限额。
+    // 接口未部署 / 超时 / 上游报错一律静默返回空数组，绝不影响主流程。
+    if (TOP_ENABLED && lockedTop) {
+      const topList = await fetchTopJournalArticles(topicSummary, {
+        sources: [lockedTop.sourceId],
+        onlySource: lockedTop.sourceId,
+        perPage: TOP_LOCKED_PER_PAGE
+      });
+      for (const a of topList) {
+        if (candidateArticles.find(x => x.doi === a.doi)) continue;
+        candidateArticles.push(a);
+      }
+    } else if (TOP_ENABLED && currentCiteJournal === 'all') {
+      const topList = await fetchTopJournalArticles(topicSummary);
+      for (const a of topList) {
+        if (candidateArticles.find(x => x.doi === a.doi)) continue;
+        candidateArticles.push(a);
+      }
+    }
+
     if (candidateArticles.length === 0) {
       resultsDiv.innerHTML = renderNoResult('the given paragraph');
       btn.disabled = false;
@@ -2685,6 +2876,18 @@ Return ONLY a JSON array of indices, ordered by relevance (most relevant first):
       topArts = candidateArticles.slice(0, 5);
     }
 
+    // ── 展示规则：MAP 文章优先，顶刊限额 2 篇 ──
+    // 顶刊只作为补充，不与 MAP 自家期刊争抢曝光：MAP 文章整体排前，顶刊最多 2 篇
+    // 并排在 MAP 之后，混在同一个列表里（不做独立分区）。必须在 Step3 之前完成，
+    // 因为引用标记的编号 [n] 依赖 topArts 的顺序。
+    // 用户单独锁定某本顶刊时（lockedTop）不适用限额：结果本来就只来自这一本，
+    // 按 AI 精排出的正常数量显示。
+    if (!lockedTop && topArts.some(a => a.isTop)) {
+      const mapArts = topArts.filter(a => !a.isTop);
+      const topOnly = topArts.filter(a => a.isTop).slice(0, TOP_MAX_PER_PARA);
+      topArts = mapArts.concat(topOnly);
+    }
+
     // Step 3: Ask AI to insert citations directly into the paragraph
     // Include each article's abstract so the AI can ground its citation reasons
     // in actual article content (rule: Reason-grounding) instead of guessing
@@ -2704,7 +2907,9 @@ The researcher's paragraph (read it to locate citations — never output it):
 ${para}
 """
 
-Relevant MAP journal articles that can be cited (each entry includes its abstract — USE the abstract content to decide citation placement and to write grounded reasons):
+${lockedTop
+  ? 'Relevant articles from ' + lockedTop.name + ' that can be cited'
+  : 'Relevant MAP journal articles that can be cited'} (each entry includes its abstract — USE the abstract content to decide citation placement and to write grounded reasons):
 ${artList}
 
 CRITICAL RULES for citation placement:
@@ -3330,7 +3535,10 @@ function renderCiteResults(citeResult, articles, rawPara) {
     annotated = annotated.replace(/\[(\d+)\]/g, (m, n) => {
       const ref = parseInt(n, 10);
       const art = articles[ref - 1];
-      const url = art ? 'https://www.maxapress.com/article/doi/' + art.doi : '#';
+      // 顶刊（Nature/Science/PNAS）不是 MAP 刊，正文里的上标标记同样要指向 doi.org，
+      // 否则点开会跳到 maxapress.com/article/doi/10.1038/... 这种不存在的页面。
+      const url = !art ? '#'
+        : (art.isTop ? 'https://doi.org/' + art.doi : 'https://www.maxapress.com/article/doi/' + art.doi);
       const displayN = displayMap.get(ref) || ref;
       return `<sup><a class="cite-marker" href="${url}" target="_blank" title="${art ? escHtml(art.title) : ''}">[${displayN}]</a></sup>`;
     });
@@ -3384,8 +3592,11 @@ function renderCiteResults(citeResult, articles, rawPara) {
       const a = articles[ref - 1];
       if (!a) return;
       const displayNum = i + 1;  // sequential [1]..[N] shown to the user
-      const url = 'https://www.maxapress.com/article/doi/' + a.doi;
-      const jUrl = 'https://www.maxapress.com/' + a.jId;
+      // 顶刊（Nature/Science/PNAS）不在 MAP 站点上，链接指向 doi.org；
+      // MAP 自家刊仍指向 maxapress.com 文章页。
+      const isTop = !!a.isTop;
+      const url = isTop ? 'https://doi.org/' + a.doi : 'https://www.maxapress.com/article/doi/' + a.doi;
+      const jUrl = isTop ? 'https://doi.org/' + a.doi : 'https://www.maxapress.com/' + a.jId;
       const tl = TYPE_LABEL[a.type] || a.type || '研究论文';
       const tc = TYPE_CSS[a.type]  || 'tag-ARTICLE';
       // APA format
@@ -3406,10 +3617,10 @@ function renderCiteResults(citeResult, articles, rawPara) {
           ${titleCn ? `<div class="art-title-cn">${escHtml(titleCn)}</div>` : ''}
           <div class="art-meta">
             <a href="${jUrl}" class="art-journal" target="_blank">${escHtml(a.jName)}</a>
-            <span>${a.year}${a.volume?' · Vol.'+a.volume:''}${a.issue?'('+a.issue+')':''}</span>
+            <span>${isTop ? '最新论文' : a.year + (a.volume?' · Vol.'+a.volume:'') + (a.issue?'('+a.issue+')':'')}</span>
             <span class="art-tag ${tc}">${tl}</span>
           </div>
-          ${reason ? `<div class="cite-reason"><span class="cite-reason-icon">💡</span>${escHtml(reason)}</div>` : ''}
+          ${reason ? `<div class="cite-reason"><span class="cite-reason-icon">💡</span><span class="cite-reason-label">推荐理由：</span><span class="cite-reason-text">${escHtml(reason)}</span></div>` : ''}
           <div class="cite-formats">
             <div class="cite-format-row">
               <span class="cite-fmt-label">APA</span>
