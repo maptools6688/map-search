@@ -210,7 +210,6 @@ body {
   align-items: center;
   gap: 8px;
 }
-.card-label .icon { font-size: 18px; }
 
 /* ── Textarea ── */
 .para-textarea {
@@ -248,10 +247,8 @@ body {
   flex-wrap: wrap;
 }
 .cite-journal-label { font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; }
-.cite-journal-sub { font-size: 12px; color: var(--text-light); }
 @media (max-width: 760px) {
   .cite-journal-row { gap: 8px; }
-  .cite-journal-sub { width: 100%; }
 }
 .btn-primary {
   padding: 11px 30px;
@@ -805,21 +802,21 @@ a.cite-marker:hover { background: #f5b7b1; }
   <!-- Mode Tabs -->
   <div class="mode-tabs">
     <button class="mode-tab active" id="tab-cite" onclick="switchTab('cite')">
-      <span>✍️</span> 段落参考文献推荐
+      段落参考文献推荐
     </button>
     <button class="mode-tab" id="tab-search" onclick="switchTab('search')">
-      <span>🔍</span> 关键词搜索
+      关键词搜索
     </button>
   </div>
 
   <!-- Panel A: Paragraph Citation -->
   <div class="panel active" id="panel-cite">
     <div class="card">
-      <div class="card-label"><span class="icon">📄</span>粘贴您正在撰写的段落</div>
+      <div class="card-label">粘贴您正在撰写的段落</div>
       <textarea class="para-textarea" id="paraInput"
         placeholder="在此粘贴论文段落…"></textarea>
       <div class="cite-journal-row">
-        <span class="cite-journal-label">🎯 限定期刊（可选）</span>
+        <span class="cite-journal-label">可限定期刊</span>
         <div class="journal-select-wrap" id="journalWrapCite">
           <button type="button" class="journal-trigger" onclick="toggleCiteJournalDrop(event)">
             <span id="journalTextCite">全部期刊</span>
@@ -827,10 +824,9 @@ a.cite-marker:hover { background: #f5b7b1; }
           </button>
           <div class="journal-dropdown" id="journalDropdownCite"></div>
         </div>
-        <span class="cite-journal-sub">只从选定期刊推荐参考文献；留空则智能匹配全平台</span>
       </div>
       <div class="submit-row">
-        <span class="hint-text" id="citeHint">支持中英文段落 · 智能匹配近 3 年 MAP 期刊文章</span>
+        <span class="hint-text" id="citeHint">支持中英文段落</span>
         <button class="btn-primary" id="citeBtn" onclick="doCiteSearch()">
           <span id="citeBtnContent">智能推荐参考文献</span>
         </button>
@@ -845,7 +841,7 @@ a.cite-marker:hover { background: #f5b7b1; }
   <!-- Panel B: Keyword Search -->
   <div class="panel" id="panel-search">
     <div class="card">
-      <div class="card-label"><span class="icon">🔍</span>关键词检索</div>
+      <div class="card-label">关键词检索</div>
       <div style="position:relative;">
         <div class="search-row">
           <input type="text" class="search-input" id="searchInput"
@@ -2708,12 +2704,12 @@ Return ONLY valid JSON (no markdown, no extra text):
     if (lockedTop) {
       selectedJournals = [];
       selectedField = TOP_ENABLED
-        ? '限定期刊：' + lockedTop.name + '（顶刊）'
+        ? '可限定期刊：' + lockedTop.name + '（顶刊）'
         : '顶刊已关闭（TOP_ENABLED = false）';
     } else if (currentCiteJournal !== 'all') {
       selectedJournals = [currentCiteJournal];
       const jObj = MAP_JOURNALS.find(x => x.id === currentCiteJournal);
-      selectedField = '限定期刊：' + (jObj ? jObj.name + (jObj.nameCN ? ' (' + jObj.nameCN + ')' : '') : currentCiteJournal);
+      selectedField = '可限定期刊：' + (jObj ? jObj.name + (jObj.nameCN ? ' (' + jObj.nameCN + ')' : '') : currentCiteJournal);
     }
     // If AI didn't pick any journals, fall back to keyword-based findArticles
     if (!selectedJournals.length && !lockedTop) {
@@ -3558,7 +3554,7 @@ function renderCiteResults(citeResult, articles, rawPara) {
     const escAnnotated = plainAnnotated.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 
     html += `<div class="card">
-      <div class="card-label"><span class="icon">✨</span>已加入参考文献标注的段落</div>
+      <div class="card-label">已加入参考文献标注的段落</div>
       <div class="annotated-para">${annotated}</div>
       <div class="annotated-actions">
         <button class="copy-btn" data-text="${escAnnotated}" onclick="copyText(this)">📋 复制带标注的段落</button>
@@ -3577,16 +3573,11 @@ function renderCiteResults(citeResult, articles, rawPara) {
         if (ins.ref && ins.titleZh) titleZhMap[ins.ref] = ins.titleZh;
       });
     }
-    const fallbackNotice = (citeResult && citeResult._fallback)
-      ? '<div style=\"margin:0 0 12px 0;padding:8px 12px;background:#fff7e6;border-left:4px solid #faad14;border-radius:4px;color:#874d00;font-size:13px;\">🛟 智能模型本次未主动返回推荐，已按相关性自动兜底插入以下文献。</div>'
-      : '';
-
     html += `<div class="card">
       <div class="articles-header">
         <div class="articles-title">参考文献详情</div>
-        <div class="articles-count">${displayedArticles.length} 篇 · ${y0}–${y1} 年</div>
-      </div>
-      ${fallbackNotice}`;
+        <div class="articles-count">${displayedArticles.length} 篇</div>
+      </div>`;
 
     sortedRefs.forEach((ref, i) => {
       const a = articles[ref - 1];
@@ -3719,18 +3710,6 @@ function copyText(btn) {
   } else {
     attachChips();
   }
-})();
-
-// 动态刷新检索范围提示（滚动 3 年窗口：当前年-2 ~ 当前年）
-(function updateRangeHint() {
-  const run = () => {
-    const el = document.getElementById('citeHint');
-    if (!el) return;
-    const [y0, y1] = getYearRange();
-    el.textContent = '支持中英文段落 · 智能匹配 ' + y0 + '–' + y1 + ' 年 MAP 期刊文章';
-  };
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
-  else run();
 })();
 
 // ── RIS 下载 ──
